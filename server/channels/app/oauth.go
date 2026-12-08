@@ -6,12 +6,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	b64 "encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,7 +34,11 @@ import (
 const (
 	OAuthCookieMaxAgeSeconds = 30 * 60 // 30 minutes
 	CookieOAuth              = "MMOAUTH"
+	CookieOAuthIdToken       = "MMOIDCIDTOKEN"
 	OpenIDScope              = "openid"
+	openIDLogoutIntentCookie = "MMOIDCLOGOUT"
+	openIDLogoutIntentType   = "openid-logout"
+	openIDLogoutIntentTTL    = time.Minute
 )
 
 const oauthTokenRedacted = "[REDACTED]"
@@ -759,7 +765,7 @@ func (a *App) getSSOProvider(service string) (einterfaces.OAuthProvider, *model.
 		return nil, model.NewAppError("getSSOProvider", "api.user.authorize_oauth_user.unsupported.app_error", nil, "service="+service, http.StatusNotImplemented)
 	}
 	providerType := service
-	if strings.Contains(*sso.Scope, OpenIDScope) {
+	if strings.Contains(*sso.Scope, OpenIDScope) && model.SafeDereference(sso.DiscoveryEndpoint) != "" {
 		providerType = model.ServiceOpenid
 	}
 	provider := einterfaces.GetOAuthProvider(providerType)
@@ -795,20 +801,22 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 			map[string]any{"Service": service}, "", http.StatusBadRequest).Wrap(err)
 	}
 
-	if *authUser.AuthData == "" {
+	if authUser == nil || model.SafeDereference(authUser.AuthData) == "" {
 		return nil, model.NewAppError("LoginByOAuth3", "api.user.login_by_oauth.parse.app_error",
 			map[string]any{"Service": service}, "", http.StatusBadRequest)
 	}
 
-	user, appErr := a.GetUserByAuth(model.NewPointer(*authUser.AuthData), service)
+	user, appErr := a.GetUserByAuth(authUser.AuthData, service)
 	if appErr != nil {
-		if appErr.Id == MissingAuthAccountError {
-			user, appErr = a.linkOAuthUserByVerifiedEmail(rctx, service, authUser)
-			if appErr == nil && user == nil {
-				user, appErr = a.CreateOAuthUser(rctx, service, bytes.NewReader(buf.Bytes()), inviteToken, inviteId, tokenUser)
-			}
-		} else {
+		if appErr.Id != MissingAuthAccountError {
 			return nil, appErr
+		}
+		user, appErr = a.linkOAuthUserByVerifiedEmail(rctx, service, authUser)
+		if appErr != nil {
+			return nil, appErr
+		}
+		if user == nil {
+			return a.CreateOAuthUser(rctx, service, bytes.NewReader(buf.Bytes()), inviteToken, inviteId, tokenUser)
 		}
 	} else {
 		// OAuth doesn't run through CheckUserPreflightAuthenticationCriteria, so prevent bot login
@@ -817,17 +825,19 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 		if user.IsBot {
 			return nil, model.NewAppError("loginByOAuth", "api.user.login_by_oauth.bot_login_forbidden.app_error", nil, "", http.StatusForbidden)
 		}
+		if service == model.ServiceOpenid {
+			if appErr = checkUserNotDisabled(user); appErr != nil {
+				return nil, appErr
+			}
+		}
 
 		if appErr = a.UpdateOAuthUserAttrs(rctx, bytes.NewReader(buf.Bytes()), user, provider, service, tokenUser); appErr != nil {
 			return nil, appErr
 		}
-
-		if appErr = a.AddUserToTeamByInviteIfNeeded(rctx, user, inviteToken, inviteId); appErr != nil {
-			rctx.Logger().Warn("Failed to add user to team", mlog.Err(appErr))
-		}
 	}
 
-	if appErr != nil {
+	if appErr = a.AddUserToTeamByInviteIfNeeded(rctx, user, inviteToken, inviteId); appErr != nil {
+		rctx.Logger().Warn("Failed to add user to team", mlog.Err(appErr))
 		return nil, appErr
 	}
 
@@ -851,10 +861,6 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, appErr
 	}
 
-	if user.AuthService != "" {
-		return nil, nil
-	}
-
 	if appErr := checkUserNotBot(user); appErr != nil {
 		return nil, appErr
 	}
@@ -863,18 +869,128 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, appErr
 	}
 
-	if _, err := a.Srv().Store().User().UpdateAuthData(user.Id, service, authUser.AuthData, "", false); err != nil {
+	linkedUser, err := a.Srv().Store().User().LinkAuthDataByEmail(user.Id, authUser.Email, service, *authUser.AuthData)
+	if err != nil {
 		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
+	if linkedUser == nil {
+		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusConflict)
+	}
 
-	a.InvalidateCacheForUser(user.Id)
+	a.InvalidateCacheForUser(linkedUser.Id)
+	rctx.Logger().Info("Matched existing account to OpenID identity by verified email", mlog.String("user_id", linkedUser.Id))
 
-	user.AuthService = service
-	user.AuthData = authUser.AuthData
+	return linkedUser, nil
+}
 
-	rctx.Logger().Info("Linked existing account to OpenID identity by verified email", mlog.String("user_id", user.Id))
+func (a *App) AttachOpenIDLogoutHint(w http.ResponseWriter, r *http.Request, idToken string) {
+	if idToken == "" {
+		return
+	}
+	a.setOpenIDLogoutHint(w, r, idToken, *a.Config().ServiceSettings.SessionLengthSSOInHours*60*60)
+}
 
-	return user, nil
+func (a *App) setOpenIDLogoutHint(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	subpath, _ := utils.GetSubpathFromConfig(a.Config())
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieOAuthIdToken,
+		Value:    value,
+		Path:     subpath,
+		Domain:   a.GetCookieDomain(),
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   GetProtocol(r) == "https",
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// SetOpenIDLogoutIntent is called by the authenticated logout POST. The browser
+// receives an opaque one-use cookie so the ID token stays out of the webapp.
+func (a *App) SetOpenIDLogoutIntent(w http.ResponseWriter, r *http.Request) error {
+	token := model.NewToken(openIDLogoutIntentType, openIDLogoutHintDigest(openIDLogoutHint(r)))
+	if err := a.Srv().Store().Token().Save(token); err != nil {
+		return err
+	}
+	a.setOpenIDLogoutIntentCookie(w, r, token.Token, int(openIDLogoutIntentTTL/time.Second))
+	return nil
+}
+
+func openIDLogoutHint(r *http.Request) string {
+	if cookie, err := r.Cookie(CookieOAuthIdToken); err == nil {
+		return cookie.Value
+	}
+	return ""
+}
+
+func openIDLogoutHintDigest(hint string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(hint)))
+}
+
+func (a *App) setOpenIDLogoutIntentCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	subpath, _ := utils.GetSubpathFromConfig(a.Config())
+	http.SetCookie(w, &http.Cookie{
+		Name:     openIDLogoutIntentCookie,
+		Value:    value,
+		Path:     path.Join(subpath, "oauth/openid/logout"),
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   GetProtocol(r) == "https",
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (a *App) CompleteOpenIDLogout(w http.ResponseWriter, r *http.Request) string {
+	subpath, _ := utils.GetSubpathFromConfig(a.Config())
+	fallback := path.Join(subpath, "login") + "?extra=logged_out"
+
+	intent, err := r.Cookie(openIDLogoutIntentCookie)
+	if err != nil {
+		return fallback
+	}
+	token, appErr := a.ConsumeTokenOnce(openIDLogoutIntentType, intent.Value)
+	hint := openIDLogoutHint(r)
+	if appErr != nil || model.GetMillis()-token.CreateAt > openIDLogoutIntentTTL.Milliseconds() ||
+		token.Extra != openIDLogoutHintDigest(hint) {
+		return fallback
+	}
+
+	a.setOpenIDLogoutIntentCookie(w, r, "", -1)
+	a.setOpenIDLogoutHint(w, r, "", -1)
+
+	siteURL := a.GetSiteURL()
+	if siteURL == "" {
+		return fallback
+	}
+	provider, appErr := a.getSSOProvider(model.ServiceOpenid)
+	if appErr != nil {
+		return fallback
+	}
+	endSessionProvider, ok := provider.(interface {
+		GetEndSessionEndpoint(config *model.Config, service string) (string, error)
+	})
+	if !ok {
+		return fallback
+	}
+
+	endSessionURL, err := endSessionProvider.GetEndSessionEndpoint(a.Config(), model.ServiceOpenid)
+	if err != nil {
+		return fallback
+	}
+	endpoint, err := url.Parse(endSessionURL)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") {
+		return fallback
+	}
+
+	q := endpoint.Query()
+	if clientID := model.SafeDereference(a.Config().OpenIdSettings.Id); clientID != "" {
+		q.Set("client_id", clientID)
+	}
+	q.Set("post_logout_redirect_uri", strings.TrimRight(siteURL, "/")+"/login?extra=logged_out")
+	if hint != "" {
+		q.Set("id_token_hint", hint)
+	}
+	endpoint.RawQuery = q.Encode()
+	return endpoint.String()
 }
 
 // LoginByIntune authenticates a user using a Microsoft Entra ID access_token from MSAL
@@ -1082,7 +1198,13 @@ func (a *App) GetAuthorizationCode(rctx request.CTX, w http.ResponseWriter, r *h
 	return authURL, nil
 }
 
-func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *http.Request, service, code, state, redirectURI string) (io.ReadCloser, map[string]string, *model.User, *model.AppError) {
+// OAuthUserInfo carries the provider response through account validation and session creation.
+type OAuthUserInfo struct {
+	io.ReadCloser
+	IDToken string
+}
+
+func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *http.Request, service, code, state, redirectURI string) (*OAuthUserInfo, map[string]string, *model.User, *model.AppError) {
 	provider, e := a.getSSOProvider(service)
 	if e != nil {
 		return nil, nil, nil, e
@@ -1181,15 +1303,16 @@ func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *htt
 		return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.missing.app_error", nil, "response_body="+redactOAuthTokenResponse(buf.String()), http.StatusInternalServerError)
 	}
 
-	p = url.Values{}
-	p.Set("access_token", ar.AccessToken)
-
 	var userFromToken *model.User
-	if ar.IdToken != "" {
+	if validator, ok := provider.(interface {
+		ValidateIDToken(request.CTX, string, string, *model.SSOSettings) (*model.User, error)
+	}); ok {
+		userFromToken, err = validator.ValidateIDToken(rctx, ar.IdToken, ar.AccessToken, sso)
+	} else if ar.IdToken != "" {
 		userFromToken, err = provider.GetUserFromIdToken(rctx, ar.IdToken)
-		if err != nil {
-			return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.token_failed.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
-		}
+	}
+	if err != nil {
+		return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.token_failed.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
 	req, requestErr = http.NewRequest("GET", *sso.UserAPIEndpoint, strings.NewReader(""))
@@ -1226,7 +1349,7 @@ func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *htt
 	}
 
 	// Note that resp.Body is not closed here, so it must be closed by the caller
-	return resp.Body, stateProps, userFromToken, nil
+	return &OAuthUserInfo{ReadCloser: resp.Body, IDToken: ar.IdToken}, stateProps, userFromToken, nil
 }
 
 func (a *App) SwitchEmailToOAuth(rctx request.CTX, w http.ResponseWriter, r *http.Request, email, password, code, service string) (string, *model.AppError) {

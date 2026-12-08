@@ -75,6 +75,7 @@ func TestUserStore(t *testing.T, rctx request.CTX, ss store.Store, s SqlStore) {
 	t.Run("UpdatePassword", func(t *testing.T) { testUserStoreUpdatePassword(t, rctx, ss) })
 	t.Run("Delete", func(t *testing.T) { testUserStoreDelete(t, rctx, ss) })
 	t.Run("UpdateAuthData", func(t *testing.T) { testUserStoreUpdateAuthData(t, rctx, ss) })
+	t.Run("LinkAuthDataByEmail", func(t *testing.T) { testUserStoreLinkAuthDataByEmail(t, rctx, ss) })
 	t.Run("ResetAuthDataToEmailForUsers", func(t *testing.T) { testUserStoreResetAuthDataToEmailForUsers(t, rctx, ss) })
 	t.Run("UserUnreadCount", func(t *testing.T) { testUserUnreadCount(t, rctx, ss) })
 	t.Run("UpdateMfaSecret", func(t *testing.T) { testUserStoreUpdateMfaSecret(t, rctx, ss) })
@@ -2418,6 +2419,48 @@ func testUserStoreUpdateAuthData(t *testing.T, rctx request.CTX, ss store.Store)
 	require.Equal(t, service, user.AuthService, "AuthService was not updated correctly")
 	require.Equal(t, authData, *user.AuthData, "AuthData was not updated correctly")
 	require.Equal(t, "", user.Password, "Password was not cleared properly")
+}
+
+func testUserStoreLinkAuthDataByEmail(t *testing.T, rctx request.CTX, ss store.Store) {
+	user, err := ss.User().Save(rctx, &model.User{Email: MakeEmail(), Password: "password"})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ss.User().PermanentDelete(rctx, user.Id)) })
+	service := model.ServiceOpenid
+	subject := model.NewId()
+
+	linked, err := ss.User().LinkAuthDataByEmail(user.Id, MakeEmail(), service, subject)
+	require.NoError(t, err)
+	require.Nil(t, linked, "the email on the account must still match")
+
+	start := make(chan struct{})
+	results := make(chan store.StoreResult[*model.User], 2)
+	for range 2 {
+		go func() {
+			<-start
+			linkedUser, err := ss.User().LinkAuthDataByEmail(user.Id, user.Email, service, subject)
+			results <- store.StoreResult[*model.User]{Data: linkedUser, NErr: err}
+		}()
+	}
+	close(start)
+	for range 2 {
+		result := <-results
+		require.NoError(t, result.NErr)
+		require.NotNil(t, result.Data, "concurrent requests for the same identity must both resolve the linked account")
+		assert.Equal(t, user.Id, result.Data.Id)
+		assert.Equal(t, service, result.Data.AuthService)
+		assert.Equal(t, subject, model.SafeDereference(result.Data.AuthData))
+		assert.Empty(t, result.Data.Password)
+	}
+
+	linked, err = ss.User().LinkAuthDataByEmail(user.Id, user.Email, service, model.NewId())
+	require.NoError(t, err)
+	assert.Nil(t, linked)
+	linked, err = ss.User().LinkAuthDataByEmail(user.Id, user.Email, model.ServiceGitlab, subject)
+	require.NoError(t, err)
+	assert.Nil(t, linked)
+	stored, err := ss.User().GetByAuth(&subject, service)
+	require.NoError(t, err)
+	assert.Equal(t, user.Id, stored.Id)
 }
 
 func testUserStoreResetAuthDataToEmailForUsers(t *testing.T, rctx request.CTX, ss store.Store) {

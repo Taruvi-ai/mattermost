@@ -377,6 +377,44 @@ func TestUserLoginAudit(t *testing.T) {
 	assert.Equal(t, sess[0].Id, entry.SessionID)
 }
 
+func TestLogoutOpenIDIntent(t *testing.T) {
+	th := Setup(t)
+	th.App.UpdateConfig(func(cfg *model.Config) { *cfg.OpenIdSettings.Enable = true })
+	user, _, err := th.Client.Login(context.Background(), th.BasicUser.Email, th.BasicUser.Password)
+	require.NoError(t, err)
+	session, appErr := th.App.GetSession(th.Client.AuthToken)
+	require.Nil(t, appErr)
+
+	_, err = th.App.Srv().Store().User().UpdateAuthData(user.Id, model.ServiceOpenid, model.NewPointer(model.NewId()), "", false)
+	require.NoError(t, err)
+	th.App.InvalidateCacheForUser(user.Id)
+
+	endpoint := th.Client.APIURL + "/users/logout"
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, nil)
+	require.NoError(t, err)
+	req.AddCookie(&http.Cookie{Name: model.SessionCookieToken, Value: session.Token})
+	req.Header.Set(model.HeaderCsrfToken, session.GetCSRF())
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+
+	response, err := th.Client.HTTPClient.Do(req)
+	require.NoError(t, err)
+	defer closeBody(response)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	var intent *http.Cookie
+	for _, cookie := range response.Cookies() {
+		if cookie.Name == "MMOIDCLOGOUT" {
+			intent = cookie
+		}
+	}
+	require.NotNil(t, intent)
+	assert.True(t, intent.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, intent.SameSite)
+
+	_, appErr = th.App.GetSession(session.Token)
+	require.NotNil(t, appErr)
+}
+
 func TestLogoutAuditAuthStatus(t *testing.T) {
 	logFile, err := os.CreateTemp("", "logout_audit.log")
 	require.NoError(t, err)

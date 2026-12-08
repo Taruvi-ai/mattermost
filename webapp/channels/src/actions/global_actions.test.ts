@@ -4,9 +4,13 @@
 import type {Team} from '@mattermost/types/teams';
 import type {UserProfile} from '@mattermost/types/users';
 
-import {redirectUserToDefaultTeam, toggleSideBarRightMenuAction, getTeamRedirectChannelIfIsAccesible} from 'actions/global_actions';
+import {logout} from 'mattermost-redux/actions/users';
+import {RequestStatus} from 'mattermost-redux/constants';
+
+import {emitUserLoggedOutEvent, redirectUserToDefaultTeam, toggleSideBarRightMenuAction, getTeamRedirectChannelIfIsAccesible} from 'actions/global_actions';
 import {close as closeLhs} from 'actions/views/lhs';
 import {closeRightHandSide, closeMenu as closeRhsMenu} from 'actions/views/rhs';
+import {setLogoutRedirect} from 'store';
 import LocalStorageStore from 'stores/local_storage_store';
 import reduxStore from 'stores/redux_store';
 
@@ -26,6 +30,11 @@ jest.mock('actions/views/lhs', () => ({
 
 jest.mock('mattermost-redux/actions/users', () => ({
     loadMe: () => ({type: 'MOCK_RECEIVED_ME'}),
+    logout: jest.fn(),
+}));
+
+jest.mock('store', () => ({
+    setLogoutRedirect: jest.fn(),
 }));
 
 jest.mock('stores/redux_store', () => {
@@ -36,6 +45,37 @@ jest.mock('stores/redux_store', () => {
 });
 
 describe('actions/global_actions', () => {
+    it('does not replace a logout destination while logout is in progress', () => {
+        getState.mockImplementation(mockStore({
+            requests: {users: {logout: {status: RequestStatus.STARTED}}},
+        }).getState);
+        jest.mocked(setLogoutRedirect).mockClear();
+
+        emitUserLoggedOutEvent('/', false, false);
+
+        expect(setLogoutRedirect).not.toHaveBeenCalled();
+    });
+
+    it('keeps a tab notified of logout on manual sign-in without starting Keycloak logout again', () => {
+        getState.mockImplementation(mockStore({
+            requests: {users: {logout: {status: RequestStatus.NOT_STARTED}}},
+            entities: {
+                general: {
+                    config: {
+                        SiteURL: 'https://chat.example.com/chat',
+                        EnableSignUpWithOpenId: 'true',
+                    },
+                },
+            },
+        }).getState);
+        jest.mocked(reduxStore.dispatch).mockReturnValueOnce(Promise.resolve());
+
+        emitUserLoggedOutEvent('/', false, false);
+
+        expect(setLogoutRedirect).toHaveBeenCalledWith(reduxStore, '/chat/login?extra=logged_out');
+        expect(logout).toHaveBeenCalledWith();
+    });
+
     describe('redirectUserToDefaultTeam', () => {
         it('should redirect to /select_team when no team is available', async () => {
             const store = mockStore({

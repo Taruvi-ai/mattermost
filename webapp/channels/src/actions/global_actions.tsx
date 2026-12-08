@@ -18,7 +18,7 @@ import {
 } from 'mattermost-redux/actions/channels';
 import {fetchTeamScheduledPosts} from 'mattermost-redux/actions/scheduled_posts';
 import {logout, loadMe} from 'mattermost-redux/actions/users';
-import {Preferences} from 'mattermost-redux/constants';
+import {Preferences, RequestStatus} from 'mattermost-redux/constants';
 import {appsEnabled} from 'mattermost-redux/selectors/entities/apps';
 import {getCurrentChannelStats, getCurrentChannelId, getMyChannelMember, getRedirectChannelNameForTeam, getChannelsNameMapInTeam, getAllDirectChannels, getChannelMessageCount} from 'mattermost-redux/selectors/entities/channels';
 import {getConfig, isPerformanceDebuggingEnabled} from 'mattermost-redux/selectors/entities/general';
@@ -34,8 +34,10 @@ import {clearUserCookie} from 'actions/views/cookie';
 import {close as closeLhs} from 'actions/views/lhs';
 import {closeRightHandSide, closeMenu as closeRhsMenu, updateRhsState} from 'actions/views/rhs';
 import * as WebsocketActions from 'actions/websocket_actions';
+import {getBasePath, isOpenIDOnly} from 'selectors/general';
 import {getCurrentLocale} from 'selectors/i18n';
 import {getIsRhsOpen, getPreviousRhsState, getRhsState} from 'selectors/rhs';
+import {setLogoutRedirect} from 'store';
 import BrowserStore from 'stores/browser_store';
 import LocalStorageStore from 'stores/local_storage_store';
 import store from 'stores/redux_store';
@@ -46,7 +48,9 @@ import WebSocketClient from 'client/web_websocket_client';
 import {getHistory} from 'utils/browser_history';
 import {ActionTypes, PostTypes, RHSStates, ModalIdentifiers, PreviousViewedTypes} from 'utils/constants';
 import DesktopApp from 'utils/desktop_api';
+import {isEmbedded} from 'utils/embed';
 import {filterAndSortTeamsByDisplayName} from 'utils/team_utils';
+import {isDesktopApp} from 'utils/user_agent';
 import * as Utils from 'utils/utils';
 
 import type {ActionFuncAsync, ThunkActionFunc, GlobalState} from 'types/store';
@@ -268,12 +272,28 @@ export function emitLocalUserTypingEvent(channelId: string, parentPostId: string
 }
 
 export function emitUserLoggedOutEvent(redirectTo = '/', shouldSignalLogout = true, userAction = true) {
+    const state = getState();
+    if (state.requests.users.logout.status === RequestStatus.STARTED) {
+        return;
+    }
+
     // If the logout was intentional, discard knowledge about having previously been logged in.
     // This bit is otherwise used to detect session expirations on the login page.
     if (userAction) {
         LocalStorageStore.setWasLoggedIn(false);
     }
 
+    const manualLogin = redirectTo === '/' && isOpenIDOnly(state) && (userAction || !shouldSignalLogout);
+    const endOpenIDSession = manualLogin && userAction && !isDesktopApp() && !isEmbedded();
+    const basePath = getBasePath(state).replace(/\/+$/, '');
+    let destination;
+    if (manualLogin) {
+        destination = basePath + (endOpenIDSession ? '/oauth/openid/logout' : '/login?extra=logged_out');
+    } else if (redirectTo !== '/') {
+        destination = basePath + redirectTo;
+    }
+
+    setLogoutRedirect(store, destination);
     dispatch(logout()).then(() => {
         if (shouldSignalLogout) {
             BrowserStore.signalLogout();
@@ -285,9 +305,8 @@ export function emitUserLoggedOutEvent(redirectTo = '/', shouldSignalLogout = tr
         WebsocketActions.close();
 
         clearUserCookie();
-
-        getHistory().push(redirectTo);
     }).catch(() => {
+        setLogoutRedirect(store);
         getHistory().push(redirectTo);
     });
 }

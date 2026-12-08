@@ -108,9 +108,9 @@ export default class ErrorPage extends React.PureComponent<Props> {
                     />
                 </Link>
             );
-        } else if (type === ErrorPageTypes.OAUTH_ACCESS_DENIED || type === ErrorPageTypes.OAUTH_MISSING_CODE) {
+        } else if (type === ErrorPageTypes.OAUTH_ACCESS_DENIED || type === ErrorPageTypes.OAUTH_MISSING_CODE || returnTo === '/login?extra=login_error') {
             backButton = (
-                <Link to='/'>
+                <Link to='/login?extra=login_error'>
                     <FormattedMessage
                         id='error.generic.link_login'
                         defaultMessage='Back to Login Page'

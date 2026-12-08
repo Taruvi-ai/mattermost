@@ -1630,6 +1630,36 @@ func (_m *UserStore) IsEmpty(excludeBots bool) (bool, error) {
 	return r0, r1
 }
 
+// LinkAuthDataByEmail provides a mock function with given fields: userID, email, service, authData
+func (_m *UserStore) LinkAuthDataByEmail(userID string, email string, service string, authData string) (*model.User, error) {
+	ret := _m.Called(userID, email, service, authData)
+
+	if len(ret) == 0 {
+		panic("no return value specified for LinkAuthDataByEmail")
+	}
+
+	var r0 *model.User
+	var r1 error
+	if rf, ok := ret.Get(0).(func(string, string, string, string) (*model.User, error)); ok {
+		return rf(userID, email, service, authData)
+	}
+	if rf, ok := ret.Get(0).(func(string, string, string, string) *model.User); ok {
+		r0 = rf(userID, email, service, authData)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*model.User)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(string, string, string, string) error); ok {
+		r1 = rf(userID, email, service, authData)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
 // PermanentDelete provides a mock function with given fields: rctx, userID
 func (_m *UserStore) PermanentDelete(rctx request.CTX, userID string) error {
 	ret := _m.Called(rctx, userID)

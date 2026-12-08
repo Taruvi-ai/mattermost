@@ -50,6 +50,28 @@ func TestOAuthComplete_AccessDenied(t *testing.T) {
 	assert.Equal(t, "TestService", location.Query().Get("service"))
 }
 
+func TestOpenIDLoginFailureReturnsRecoverableError(t *testing.T) {
+	th := Setup(t).InitBasic(t)
+	th.App.UpdateConfig(func(cfg *model.Config) {
+		*cfg.OpenIdSettings.Enable = false
+	})
+	c := &Context{
+		App:        th.App,
+		Params:     &Params{Service: model.ServiceOpenid},
+		AppContext: request.EmptyContext(th.TestLogger),
+		Logger:     th.TestLogger,
+	}
+	recorder := httptest.NewRecorder()
+	loginWithOAuth(c, recorder, httptest.NewRequest(http.MethodGet, "/oauth/openid/login", nil))
+
+	require.Equal(t, http.StatusSeeOther, recorder.Code)
+	location, err := url.Parse(recorder.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "/error", location.Path)
+	assert.Equal(t, "/login?extra=login_error", location.Query().Get("returnTo"))
+	assert.NotEmpty(t, location.Query().Get("s"))
+}
+
 func TestAuthorizeOAuthApp(t *testing.T) {
 	th := Setup(t).InitBasic(t)
 	th.Login(t, apiClient, th.SystemAdminUser)

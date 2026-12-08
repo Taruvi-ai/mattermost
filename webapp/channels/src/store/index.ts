@@ -29,6 +29,15 @@ declare global {
 window.Observable = Observable;
 
 const localForage = extendPrototype(baseLocalForage);
+const logoutRedirects = new WeakMap<Store<GlobalState>, string>();
+
+export function setLogoutRedirect(store: Store<GlobalState>, destination?: string) {
+    if (destination) {
+        logoutRedirects.set(store, destination);
+    } else {
+        logoutRedirects.delete(store);
+    }
+}
 
 export default function configureStore(preloadedState?: DeepPartial<GlobalState>, additionalReducers?: Record<string, any>): Store<GlobalState> {
     const reducers = additionalReducers ? {...appReducers, ...additionalReducers} : appReducers;
@@ -102,14 +111,19 @@ export default function configureStore(preloadedState?: DeepPartial<GlobalState>
 
             if (state.requests.users.logout.status === RequestStatus.SUCCESS && !purging) {
                 purging = true;
+                const destination = logoutRedirects.get(store);
+                logoutRedirects.delete(store);
 
                 persistor.purge().then(() => {
                     cleanLocalStorage();
                     clearUserCookie();
 
-                    // Preserve any query string parameters on logout, including parameters
-                    // used by the application such as extra and redirect_to.
-                    window.location.href = `${basePath}${window.location.search}`;
+                    // Preserve query parameters on ordinary logouts.
+                    if (destination) {
+                        window.location.replace(destination);
+                    } else {
+                        window.location.href = `${basePath}${window.location.search}`;
+                    }
 
                     setTimeout(() => {
                         purging = false;

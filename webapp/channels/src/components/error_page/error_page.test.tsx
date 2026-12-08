@@ -12,6 +12,14 @@ import {TestHelper} from 'utils/test_helper';
 import ErrorPage from './error_page';
 
 describe('ErrorPage', () => {
+    it('offers manual sign-in after OAuth authorization is denied', () => {
+        renderWithContext(
+            <ErrorPage location={{search: '?type=oauth_access_denied'}}/>,
+        );
+
+        expect(screen.getByRole('link', {name: 'Back to Login Page'})).toHaveAttribute('href', '/login?extra=login_error');
+    });
+
     it('displays cloud archived page correctly', () => {
         renderWithContext(
             (

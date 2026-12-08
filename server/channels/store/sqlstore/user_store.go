@@ -426,10 +426,10 @@ func (us SqlUserStore) UpdateFailedPasswordAttempts(userId string, attempts int)
 	return nil
 }
 
-func (us SqlUserStore) UpdateAuthData(userId string, service string, authData *string, email string, resetMfa bool) (string, error) {
+func (us SqlUserStore) updateAuthDataQuery(userId string, service string, authData *string) sq.UpdateBuilder {
 	updateAt := model.GetMillis()
 
-	updateQuery := us.getQueryBuilder().Update("Users").
+	return us.getQueryBuilder().Update("Users").
 		Set("Password", "").
 		Set("LastPasswordUpdate", updateAt).
 		Set("UpdateAt", updateAt).
@@ -437,6 +437,10 @@ func (us SqlUserStore) UpdateAuthData(userId string, service string, authData *s
 		Set("AuthService", service).
 		Set("AuthData", authData).
 		Where(sq.Eq{"Id": userId})
+}
+
+func (us SqlUserStore) UpdateAuthData(userId string, service string, authData *string, email string, resetMfa bool) (string, error) {
+	updateQuery := us.updateAuthDataQuery(userId, service, authData)
 
 	if email != "" {
 		updateQuery = updateQuery.Set("Email", sq.Expr("lower(?)", email))
@@ -455,6 +459,41 @@ func (us SqlUserStore) UpdateAuthData(userId string, service string, authData *s
 		return "", errors.Wrapf(err, "failed to update User with userId=%s", userId)
 	}
 	return userId, nil
+}
+
+// LinkAuthDataByEmail links an active, local account whose email still matches.
+// A concurrent link for the same account and identity returns the linked user.
+func (us SqlUserStore) LinkAuthDataByEmail(userID, email, service, authData string) (*model.User, error) {
+	if email == "" || service == "" || authData == "" {
+		return nil, store.NewErrInvalidInput("User", "id", userID)
+	}
+	updateQuery := us.updateAuthDataQuery(userID, service, &authData).
+		Where("Email = lower(?)", email).
+		Where(sq.Eq{"AuthService": "", "DeleteAt": 0}).
+		Where(sq.Or{sq.Eq{"AuthData": nil}, sq.Eq{"AuthData": ""}}).
+		Where(sq.Or{sq.Eq{"RemoteId": nil}, sq.Eq{"RemoteId": ""}}).
+		Where("NOT EXISTS (SELECT 1 FROM Bots WHERE Bots.UserId = Users.Id)")
+	if _, err := us.GetMaster().ExecBuilder(updateQuery); err != nil {
+		return nil, errors.Wrapf(err, "failed to link auth data to User with userId=%s", userID)
+	}
+
+	// Read the primary after the update to see any concurrent same-identity link.
+	query := us.usersQuery.Where(sq.Eq{
+		"Users.Id":          userID,
+		"Users.AuthData":    authData,
+		"Users.AuthService": service,
+		"Users.DeleteAt":    0,
+		"b.UserId":          nil,
+	}).Where("Users.Email = lower(?)", email).
+		Where(sq.Or{sq.Eq{"Users.RemoteId": nil}, sq.Eq{"Users.RemoteId": ""}})
+	var user model.User
+	if err := us.GetMaster().GetBuilder(&user, query); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, errors.Wrapf(err, "failed to read linked User with userId=%s", userID)
+	}
+	return &user, nil
 }
 
 func (us SqlUserStore) UpdateLastLogin(userId string, lastLogin int64) error {
