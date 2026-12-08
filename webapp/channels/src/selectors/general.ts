@@ -2,7 +2,7 @@
 // See LICENSE.txt for license information.
 
 import {getAccessControlSettings} from 'mattermost-redux/selectors/entities/access_control';
-import {getConfig} from 'mattermost-redux/selectors/entities/general';
+import {getConfig, getLicense} from 'mattermost-redux/selectors/entities/general';
 
 import type {GlobalState} from 'types/store';
 
@@ -24,6 +24,17 @@ export function getBasePath(state: GlobalState) {
 
 export function getConnectionId(state: GlobalState) {
     return state.websocket.connectionId;
+}
+
+export function isOpenIDOnly(state: GlobalState) {
+    const config = getConfig(state);
+    const licensed = getLicense(state)?.IsLicensed === 'true';
+
+    return config.EnableSignUpWithOpenId === 'true' &&
+        config.EnableSignInWithEmail !== 'true' && config.EnableSignInWithUsername !== 'true' &&
+        config.EnableSignUpWithGitLab !== 'true' && config.EnableSignUpWithGoogle !== 'true' &&
+        config.EnableSignUpWithOffice365 !== 'true' &&
+        !(licensed && (config.EnableLdap === 'true' || config.EnableSaml === 'true'));
 }
 
 export function isDevModeEnabled(state: GlobalState) {

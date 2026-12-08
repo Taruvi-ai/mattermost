@@ -22,6 +22,7 @@ import {getCurrentUser} from 'mattermost-redux/selectors/entities/users';
 import {redirectUserToDefaultTeam} from 'actions/global_actions';
 import {addUserToTeamFromInvite} from 'actions/team_actions';
 import {login, getUserLoginType} from 'actions/views/login';
+import {isOpenIDOnly} from 'selectors/general';
 import LocalStorageStore from 'stores/local_storage_store';
 
 import AlertBanner from 'components/alert_banner';
@@ -107,6 +108,7 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
     const {IsLicensed} = useSelector(getLicense);
     const initializing = useSelector((state: GlobalState) => state.requests.users.logout.status === RequestStatus.SUCCESS || !state.storage.initialized);
     const currentUser = useSelector(getCurrentUser);
+    const openIDOnly = useSelector(isOpenIDOnly);
     const experimentalPrimaryTeam = useSelector((state: GlobalState) => (ExperimentalPrimaryTeam ? getTeamByName(state, ExperimentalPrimaryTeam) : undefined));
     const experimentalPrimaryTeamMember = useSelector((state: GlobalState) => (experimentalPrimaryTeam ? getMyTeamMember(state, experimentalPrimaryTeam.id) : undefined));
     const onboardingFlowEnabled = useSelector(getIsOnboardingFlowEnabled);
@@ -276,6 +278,29 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
             }
         };
     };
+
+    const externalLoginOptions = getExternalLoginOptions();
+    const canAutoRedirect = openIDOnly && !isEmbedded() && pathname === '/login' &&
+        !initializing && !currentUser && !showMfa && !desktopLoginLink && !searchParam.get('server_token') &&
+        (!extraParam || extraParam === Constants.SESSION_EXPIRED);
+    const autoLoginURL = canAutoRedirect ? externalLoginOptions.find((option) => option.id === 'openid')?.url : undefined;
+
+    const returnFromDesktopLogin = useCallback(() => {
+        const params = new URLSearchParams(search);
+        params.delete('server_token');
+        params.delete('client_token');
+        params.set('extra', 'manual_login');
+        setDesktopLoginLink('');
+        history.replace({pathname: '/login', search: params.toString()});
+    }, [history, search]);
+
+    const handleHeaderBackButtonOnClick = useCallback(() => {
+        if (desktopLoginLink) {
+            returnFromDesktopLogin();
+        } else {
+            setShowMfa(false);
+        }
+    }, [desktopLoginLink, returnFromDesktopLogin]);
 
     const dismissAlert = () => {
         setAlertBanner(null);
@@ -471,7 +496,7 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
                 alternateLink: isMobileView ? getAlternateLink() : undefined,
             });
         }
-    }, [onCustomizeHeader, search, showMfa, desktopLoginLink, isMobileView, getAlternateLink]);
+    }, [onCustomizeHeader, showMfa, desktopLoginLink, isMobileView, getAlternateLink, handleHeaderBackButtonOnClick]);
 
     useEffect(() => {
         // We don't want to redirect outside of this route if we're doing Desktop App auth
@@ -541,7 +566,26 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
         }
     }, [hasError]);
 
-    if (initializing) {
+    useEffect(() => {
+        if (pathname === '/login' && desktopLoginLink) {
+            returnFromDesktopLogin();
+        }
+    }, [desktopLoginLink, pathname, returnFromDesktopLogin]);
+
+    useEffect(() => {
+        if (!autoLoginURL) {
+            return;
+        }
+
+        if (isDesktopApp()) {
+            setDesktopLoginLink(autoLoginURL);
+            history.push(`/login/desktop${search}`);
+        } else {
+            window.location.replace(autoLoginURL);
+        }
+    }, [autoLoginURL, history, search]);
+
+    if (initializing || autoLoginURL) {
         return (<LoadingScreen/>);
     }
 
@@ -810,10 +854,6 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
         }
     };
 
-    const handleHeaderBackButtonOnClick = () => {
-        setShowMfa(false);
-    };
-
     const handleInputOnChange = ({target: {value: loginId}}: React.ChangeEvent<HTMLInputElement>) => {
         setLoginId(loginId);
 
@@ -1042,7 +1082,7 @@ const Login = ({onCustomizeHeader}: LoginProps) => {
                                     )}
                                     {enableExternalSignup && (
                                         <div className={classNames('login-body-card-form-login-options', {column: !enableBaseLogin})}>
-                                            {getExternalLoginOptions().map((option) => (
+                                            {externalLoginOptions.map((option) => (
                                                 <ExternalLoginButton
                                                     key={option.id}
                                                     direction={enableBaseLogin ? undefined : 'column'}

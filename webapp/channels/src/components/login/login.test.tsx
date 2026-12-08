@@ -12,7 +12,7 @@ import LocalStorageStore from 'stores/local_storage_store';
 import Login from 'components/login/login';
 
 import mergeObjects from 'packages/mattermost-redux/test/merge_objects';
-import {renderWithContext, screen, userEvent} from 'tests/react_testing_utils';
+import {act, renderWithContext, screen, userEvent} from 'tests/react_testing_utils';
 import Constants, {WindowSizes} from 'utils/constants';
 import DesktopApp from 'utils/desktop_api';
 import {showNotification} from 'utils/notifications';
@@ -35,6 +35,8 @@ jest.mock('utils/desktop_api', () => ({
 jest.mock('utils/user_agent', () => ({
     isDesktopApp: jest.fn(),
 }));
+
+jest.mock('components/desktop_auth_token', () => () => <div data-testid='desktop-sign-in-handoff'/>);
 
 describe('components/login/Login', () => {
     const baseState = {
@@ -110,6 +112,10 @@ describe('components/login/Login', () => {
 
     beforeEach(() => {
         LocalStorageStore.setWasLoggedIn(false);
+    });
+
+    afterEach(() => {
+        (isDesktopApp as jest.Mock).mockReturnValue(false);
     });
 
     it('should match snapshot', () => {
@@ -370,6 +376,69 @@ describe('components/login/Login', () => {
 
         expect(button.style.color).toBe('rgb(0, 255, 0)');
         expect(button.style.borderColor).toBe('rgb(0, 255, 0)');
+    });
+
+    it('should auto-redirect to OpenID when it is the only sign-in method', () => {
+        (isDesktopApp as jest.Mock).mockReturnValue(true);
+
+        const history = createMemoryHistory({initialEntries: ['/login']});
+
+        const state = mergeObjects(baseState, {
+            entities: {
+                general: {
+                    config: {
+                        EnableSignUpWithOpenId: 'true',
+                        OpenIdButtonText: 'Taruvi Login',
+                    },
+                },
+            },
+        });
+
+        renderWithContext(
+            <Login/>,
+            state,
+            {history},
+        );
+
+        expect(history.location.pathname).toBe('/login/desktop');
+        expect(screen.getByTestId('desktop-sign-in-handoff')).toBeVisible();
+
+        act(() => {
+            history.goBack();
+        });
+        expect(history.location.pathname).toBe('/login');
+        expect(new URLSearchParams(history.location.search).get('extra')).toBe('manual_login');
+        expect(screen.getByRole('link', {name: /Taruvi Login/})).toBeVisible();
+    });
+
+    it('should not auto-redirect when login error or logged_out extra param is present', () => {
+        (isDesktopApp as jest.Mock).mockReturnValue(true);
+
+        for (const extra of ['login_error', 'logged_out']) {
+            const history = createMemoryHistory({
+                initialEntries: [{pathname: '/login', search: `?extra=${extra}`}],
+            });
+            history.push = jest.fn();
+
+            const state = mergeObjects(baseState, {
+                entities: {
+                    general: {
+                        config: {
+                            EnableSignUpWithOpenId: 'true',
+                            OpenIdButtonText: 'Taruvi Login',
+                        },
+                    },
+                },
+            });
+
+            renderWithContext(
+                <Login/>,
+                state,
+                {history},
+            );
+
+            expect(history.push).not.toHaveBeenCalledWith('/login/desktop');
+        }
     });
 
     it('should redirect on login', async () => {
