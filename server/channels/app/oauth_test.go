@@ -2267,29 +2267,35 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 		*cfg.TeamSettings.EnableUserCreation = false
 	})
 
-	login := func(t *testing.T, authUser *model.User) (*model.User, *model.AppError) {
+	login := func(t *testing.T, authUser *model.User, inviteID string) (*model.User, *model.AppError) {
 		t.Helper()
 		provider := &mocks.OAuthProvider{}
 		provider.On("GetSSOSettings", mock.Anything, mock.Anything, model.ServiceOpenid).Return(&model.SSOSettings{}, nil)
 		provider.On("GetUserFromJSON", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(authUser, nil)
+		previous := einterfaces.GetOAuthProvider(model.ServiceOpenid)
 		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, provider)
-		return th.App.LoginByOAuth(th.Context, model.ServiceOpenid, strings.NewReader("{}"), "", "", nil)
+		t.Cleanup(func() { einterfaces.RegisterOAuthProvider(model.ServiceOpenid, previous) })
+		return th.App.LoginByOAuth(th.Context, model.ServiceOpenid, strings.NewReader("{}"), "", inviteID, nil)
 	}
 
-	t.Run("links an existing account when the email is verified", func(t *testing.T) {
+	t.Run("links an existing account and honors its team invite", func(t *testing.T) {
 		existing := th.CreateUser(t)
+		team := th.CreateTeam(t)
 		authUser := &model.User{Username: existing.Username, Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
 
-		user, appErr := login(t, authUser)
+		user, appErr := login(t, authUser, team.InviteId)
 		require.Nil(t, appErr)
 		assert.Equal(t, existing.Id, user.Id)
+		member, appErr := th.App.GetTeamMember(th.Context, team.Id, existing.Id)
+		require.Nil(t, appErr)
+		assert.Zero(t, member.DeleteAt)
 
 		stored, appErr := th.App.GetUser(existing.Id)
 		require.Nil(t, appErr)
 		assert.Equal(t, model.ServiceOpenid, stored.AuthService)
 		assert.Equal(t, *authUser.AuthData, *stored.AuthData)
 
-		user, appErr = login(t, authUser)
+		user, appErr = login(t, authUser, "")
 		require.Nil(t, appErr)
 		assert.Equal(t, existing.Id, user.Id)
 	})
@@ -2297,7 +2303,7 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 	t.Run("does not link when the email is not verified", func(t *testing.T) {
 		existing := th.CreateUser(t)
 
-		_, appErr := login(t, &model.User{Email: existing.Email, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid})
+		_, appErr := login(t, &model.User{Email: existing.Email, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}, "")
 		require.NotNil(t, appErr)
 
 		stored, appErr := th.App.GetUser(existing.Id)
@@ -2310,7 +2316,7 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 		_, appErr := th.App.UpdateActive(th.Context, existing, false)
 		require.Nil(t, appErr)
 
-		_, appErr = login(t, &model.User{Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid})
+		_, appErr = login(t, &model.User{Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}, "")
 		require.NotNil(t, appErr)
 		assert.Equal(t, "api.user.login.inactive.app_error", appErr.Id)
 
@@ -2319,13 +2325,89 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 		assert.Empty(t, stored.AuthService)
 	})
 
+	t.Run("does not reactivate an already linked account", func(t *testing.T) {
+		existing := th.CreateUser(t)
+		authUser := &model.User{Username: existing.Username, Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
+		linked, appErr := login(t, authUser, "")
+		require.Nil(t, appErr)
+		_, appErr = th.App.UpdateActive(th.Context, linked, false)
+		require.Nil(t, appErr)
+
+		user, appErr := login(t, authUser, "")
+		require.NotNil(t, appErr)
+		assert.Nil(t, user)
+		assert.Equal(t, "api.user.login.inactive.app_error", appErr.Id)
+
+		stored, appErr := th.App.GetUser(existing.Id)
+		require.Nil(t, appErr)
+		assert.NotZero(t, stored.DeleteAt)
+	})
+
+	t.Run("does not link when the username does not match", func(t *testing.T) {
+		existing := th.CreateUser(t)
+		authUser := &model.User{Username: "someoneelse", Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
+
+		_, appErr := login(t, authUser, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		stored, appErr := th.App.GetUser(existing.Id)
+		require.Nil(t, appErr)
+		assert.Empty(t, stored.AuthService)
+		assert.Nil(t, stored.AuthData)
+	})
+
+	t.Run("checks the username and email on every login, not only the first", func(t *testing.T) {
+		existing := th.CreateUser(t)
+		sub := model.NewPointer(model.NewId())
+		_, appErr := login(t, &model.User{Username: existing.Username, Email: existing.Email, EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}, "")
+		require.Nil(t, appErr)
+
+		renamed := &model.User{Username: "renamed" + model.NewId()[:8], Email: existing.Email, EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		_, appErr = login(t, renamed, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		newEmail := &model.User{Username: existing.Username, Email: "changed-" + model.NewId() + "@example.com", EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		_, appErr = login(t, newEmail, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		// The refused logins must not have copied Keycloak's values into the account.
+		stored, appErr := th.App.GetUser(existing.Id)
+		require.Nil(t, appErr)
+		assert.Equal(t, existing.Username, stored.Username)
+		assert.Equal(t, existing.Email, stored.Email)
+
+		upperEmail := &model.User{Username: existing.Username, Email: strings.ToUpper(existing.Email), EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		user, appErr := login(t, upperEmail, "")
+		require.Nil(t, appErr)
+		assert.Equal(t, existing.Id, user.Id)
+	})
+
+	t.Run("does not create a user whose Keycloak username belongs to another account", func(t *testing.T) {
+		th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.EnableUserCreation = true })
+		t.Cleanup(func() {
+			th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.EnableUserCreation = false })
+		})
+		other := th.CreateUser(t)
+		authUser := &model.User{Username: other.Username, Email: "new-" + model.NewId() + "@example.com", EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
+
+		_, appErr := login(t, authUser, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		_, appErr = th.App.GetUserByEmail(authUser.Email)
+		require.NotNil(t, appErr, "no account should be created under a renamed username")
+	})
+
 	t.Run("does not relink an account that already has an SSO identity", func(t *testing.T) {
 		existing := th.CreateUser(t)
 		_, err := th.App.Srv().Store().User().UpdateAuthData(existing.Id, model.ServiceGitlab, model.NewPointer("gitlab-1"), "", false)
 		require.NoError(t, err)
 		th.App.InvalidateCacheForUser(existing.Id)
 
-		_, appErr := login(t, &model.User{Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid})
+		_, appErr := login(t, &model.User{Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}, "")
 		require.NotNil(t, appErr)
 
 		stored, appErr := th.App.GetUser(existing.Id)

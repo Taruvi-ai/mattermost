@@ -759,7 +759,7 @@ func (a *App) getSSOProvider(service string) (einterfaces.OAuthProvider, *model.
 		return nil, model.NewAppError("getSSOProvider", "api.user.authorize_oauth_user.unsupported.app_error", nil, "service="+service, http.StatusNotImplemented)
 	}
 	providerType := service
-	if strings.Contains(*sso.Scope, OpenIDScope) {
+	if strings.Contains(*sso.Scope, OpenIDScope) && model.SafeDereference(sso.DiscoveryEndpoint) != "" {
 		providerType = model.ServiceOpenid
 	}
 	provider := einterfaces.GetOAuthProvider(providerType)
@@ -795,20 +795,29 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 			map[string]any{"Service": service}, "", http.StatusBadRequest).Wrap(err)
 	}
 
-	if *authUser.AuthData == "" {
+	if authUser == nil || model.SafeDereference(authUser.AuthData) == "" {
 		return nil, model.NewAppError("LoginByOAuth3", "api.user.login_by_oauth.parse.app_error",
 			map[string]any{"Service": service}, "", http.StatusBadRequest)
 	}
 
-	user, appErr := a.GetUserByAuth(model.NewPointer(*authUser.AuthData), service)
+	user, appErr := a.GetUserByAuth(authUser.AuthData, service)
 	if appErr != nil {
-		if appErr.Id == MissingAuthAccountError {
-			user, appErr = a.linkOAuthUserByVerifiedEmail(rctx, service, authUser)
-			if appErr == nil && user == nil {
-				user, appErr = a.CreateOAuthUser(rctx, service, bytes.NewReader(buf.Bytes()), inviteToken, inviteId, tokenUser)
-			}
-		} else {
+		if appErr.Id != MissingAuthAccountError {
 			return nil, appErr
+		}
+		user, appErr = a.linkOAuthUserByVerifiedEmail(rctx, service, authUser)
+		if appErr != nil {
+			return nil, appErr
+		}
+		if user == nil {
+			// CreateOAuthUser renames on a clash (neha -> neha0), which would fail the match on the next login.
+			if service == model.ServiceOpenid {
+				if taken, _ := a.GetUserByUsername(authUser.Username); taken != nil {
+					rctx.Logger().Warn("Refused OpenID login because the Keycloak username belongs to another account", mlog.String("user_id", taken.Id))
+					return nil, newOpenIDMismatchError("LoginByOAuth")
+				}
+			}
+			return a.CreateOAuthUser(rctx, service, bytes.NewReader(buf.Bytes()), inviteToken, inviteId, tokenUser)
 		}
 	} else {
 		// OAuth doesn't run through CheckUserPreflightAuthenticationCriteria, so prevent bot login
@@ -817,17 +826,17 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 		if user.IsBot {
 			return nil, model.NewAppError("loginByOAuth", "api.user.login_by_oauth.bot_login_forbidden.app_error", nil, "", http.StatusForbidden)
 		}
-
-		if appErr = a.UpdateOAuthUserAttrs(rctx, bytes.NewReader(buf.Bytes()), user, provider, service, tokenUser); appErr != nil {
+		if appErr = checkUserNotDisabled(user); appErr != nil {
 			return nil, appErr
 		}
-
-		if appErr = a.AddUserToTeamByInviteIfNeeded(rctx, user, inviteToken, inviteId); appErr != nil {
-			rctx.Logger().Warn("Failed to add user to team", mlog.Err(appErr))
+		if !openIDUserMatches(authUser, user) {
+			rctx.Logger().Warn("Refused OpenID login because the Keycloak username or email does not match the account", mlog.String("user_id", user.Id))
+			return nil, newOpenIDMismatchError("LoginByOAuth")
 		}
 	}
 
-	if appErr != nil {
+	if appErr = a.AddUserToTeamByInviteIfNeeded(rctx, user, inviteToken, inviteId); appErr != nil {
+		rctx.Logger().Warn("Failed to add user to team", mlog.Err(appErr))
 		return nil, appErr
 	}
 
@@ -835,8 +844,7 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 }
 
 // linkOAuthUserByVerifiedEmail attaches an OpenID identity to an existing account that has no
-// SSO identity yet, matched by email. It only trusts emails the identity provider marks as
-// verified, so it is safe only while users cannot change their own email at the provider.
+// SSO identity yet. The verified email and the Keycloak username must both match that account.
 // It returns a nil user when no account can be linked.
 func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, authUser *model.User) (*model.User, *model.AppError) {
 	if service != model.ServiceOpenid || !authUser.EmailVerified || authUser.Email == "" {
@@ -863,6 +871,11 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, appErr
 	}
 
+	if !openIDUserMatches(authUser, user) {
+		rctx.Logger().Warn("Refused to link OpenID identity because the username does not match", mlog.String("user_id", user.Id))
+		return nil, newOpenIDMismatchError("linkOAuthUserByVerifiedEmail")
+	}
+
 	if _, err := a.Srv().Store().User().UpdateAuthData(user.Id, service, authUser.AuthData, "", false); err != nil {
 		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
@@ -871,10 +884,23 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 
 	user.AuthService = service
 	user.AuthData = authUser.AuthData
+	user.Password = ""
 
-	rctx.Logger().Info("Linked existing account to OpenID identity by verified email", mlog.String("user_id", user.Id))
+	rctx.Logger().Info("Matched existing account to OpenID identity by verified email and username", mlog.String("user_id", user.Id))
 
 	return user, nil
+}
+
+// openIDUserMatches reports whether the Keycloak identity has the same username and email as the
+// Mattermost account. It is checked on every OpenID login, not only when an account is linked.
+// The provider has already cleaned the username and lowercased the email.
+func openIDUserMatches(authUser, user *model.User) bool {
+	return authUser.Username != "" && authUser.Username == user.Username &&
+		authUser.Email != "" && strings.EqualFold(authUser.Email, user.Email)
+}
+
+func newOpenIDMismatchError(where string) *model.AppError {
+	return model.NewAppError(where, "api.user.login_by_oauth.openid_mismatch.app_error", nil, "", http.StatusConflict)
 }
 
 // LoginByIntune authenticates a user using a Microsoft Entra ID access_token from MSAL
@@ -1181,15 +1207,16 @@ func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *htt
 		return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.missing.app_error", nil, "response_body="+redactOAuthTokenResponse(buf.String()), http.StatusInternalServerError)
 	}
 
-	p = url.Values{}
-	p.Set("access_token", ar.AccessToken)
-
 	var userFromToken *model.User
-	if ar.IdToken != "" {
+	if validator, ok := provider.(interface {
+		ValidateIDToken(request.CTX, string, string, *model.SSOSettings) (*model.User, error)
+	}); ok {
+		userFromToken, err = validator.ValidateIDToken(rctx, ar.IdToken, ar.AccessToken, sso)
+	} else if ar.IdToken != "" {
 		userFromToken, err = provider.GetUserFromIdToken(rctx, ar.IdToken)
-		if err != nil {
-			return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.token_failed.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
-		}
+	}
+	if err != nil {
+		return nil, stateProps, nil, model.NewAppError("AuthorizeOAuthUser", "api.user.authorize_oauth_user.token_failed.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
 	req, requestErr = http.NewRequest("GET", *sso.UserAPIEndpoint, strings.NewReader(""))

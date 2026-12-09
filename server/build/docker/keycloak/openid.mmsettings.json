@@ -8,7 +8,7 @@
         "TokenEndpoint": "",
         "UserAPIEndpoint": "",
         "DiscoveryEndpoint": "http://localhost:8484/realms/mattermost/.well-known/openid-configuration",
-        "ButtonText": "Login using OpenID",
+        "ButtonText": "Login using Taruvi",
         "ButtonColor": "#ffaa4c"
     }
 }
