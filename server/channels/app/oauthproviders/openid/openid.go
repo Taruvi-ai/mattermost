@@ -45,8 +45,7 @@ type cachedDiscovery struct {
 
 type discoveryDocument struct {
 	oidc.ProviderConfig
-	EndSessionEndpoint string `json:"end_session_endpoint"`
-	provider           *oidc.Provider
+	provider *oidc.Provider
 }
 
 type OpenIDUser struct {
@@ -79,16 +78,19 @@ func (u *OpenIDUser) IsValid() error {
 		return errors.New("user e-mail should not be empty")
 	}
 
+	// The Keycloak username is compared with the Mattermost username on every login.
+	if u.PreferredUsername == "" {
+		return errors.New("user preferred_username should not be empty")
+	}
+
 	return nil
 }
 
 func userFromOpenIDUser(logger mlog.LoggerIFace, u *OpenIDUser, settings *model.SSOSettings) *model.User {
 	email := strings.ToLower(u.Email)
 
-	username := strings.Split(email, "@")[0]
-	if settings != nil && model.SafeDereference(settings.UsePreferredUsername) && u.PreferredUsername != "" {
-		username = strings.Split(u.PreferredUsername, "@")[0]
-	}
+	// Keycloak username, never the email prefix: it is compared with the Mattermost username.
+	username := strings.Split(u.PreferredUsername, "@")[0]
 
 	firstName, lastName := u.GivenName, u.FamilyName
 	if firstName == "" && lastName == "" && u.Name != "" {
@@ -258,23 +260,4 @@ func (p *OpenIDProvider) GetUserFromIdToken(_ request.CTX, _ string) (*model.Use
 
 func (p *OpenIDProvider) IsSameUser(_ request.CTX, dbUser, oauthUser *model.User) bool {
 	return dbUser.AuthData != nil && oauthUser.AuthData != nil && *dbUser.AuthData == *oauthUser.AuthData
-}
-
-func (p *OpenIDProvider) GetEndSessionEndpoint(config *model.Config, service string) (string, error) {
-	sso := config.GetSSOService(service)
-	if sso == nil || !model.SafeDereference(sso.Enable) {
-		return "", nil
-	}
-
-	discoveryURL := strings.TrimSpace(model.SafeDereference(sso.DiscoveryEndpoint))
-	if discoveryURL == "" {
-		return "", nil
-	}
-
-	doc, err := p.getDiscovery(discoveryURL)
-	if err != nil {
-		return "", err
-	}
-
-	return doc.EndSessionEndpoint, nil
 }
