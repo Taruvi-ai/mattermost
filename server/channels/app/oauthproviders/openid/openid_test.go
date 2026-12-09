@@ -57,27 +57,36 @@ func TestGetUserFromJSON(t *testing.T) {
 		assert.True(t, user.EmailVerified)
 		assert.Equal(t, "Prajwal K", user.FirstName)
 		assert.Equal(t, "Divate", user.LastName)
-		assert.Equal(t, "prajwaldivate", user.Username)
+		assert.Equal(t, "prajwals", user.Username)
 	})
 
-	t.Run("uses preferred_username when enabled", func(t *testing.T) {
-		settings := &model.SSOSettings{UsePreferredUsername: model.NewPointer(true)}
+	t.Run("keeps the Keycloak username when the email is different", func(t *testing.T) {
+		u := keycloakUser
+		u.Email = "ceo@company.com"
+		u.PreferredUsername = "neha"
+		user, err := provider.GetUserFromJSON(rctx, userInfoJSON(t, u), tokenUser, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "ceo@company.com", user.Email)
+		assert.Equal(t, "neha", user.Username)
+	})
+
+	t.Run("uses preferred_username even when the setting is off", func(t *testing.T) {
+		settings := &model.SSOSettings{UsePreferredUsername: model.NewPointer(false)}
 		user, err := provider.GetUserFromJSON(rctx, userInfoJSON(t, keycloakUser), tokenUser, settings)
 		require.NoError(t, err)
 		assert.Equal(t, "prajwals", user.Username)
 	})
 
-	t.Run("falls back to email when preferred_username is empty", func(t *testing.T) {
+	t.Run("rejects missing preferred_username instead of using the email prefix", func(t *testing.T) {
 		u := keycloakUser
 		u.PreferredUsername = ""
 		settings := &model.SSOSettings{UsePreferredUsername: model.NewPointer(true)}
-		user, err := provider.GetUserFromJSON(rctx, userInfoJSON(t, u), tokenUser, settings)
-		require.NoError(t, err)
-		assert.Equal(t, "prajwaldivate", user.Username)
+		_, err := provider.GetUserFromJSON(rctx, userInfoJSON(t, u), tokenUser, settings)
+		require.Error(t, err)
 	})
 
 	t.Run("splits name when given and family names are missing", func(t *testing.T) {
-		u := OpenIDUser{Sub: keycloakUser.Sub, Email: "anuj@example.com", Name: "Anuj K Vadecha"}
+		u := OpenIDUser{Sub: keycloakUser.Sub, Email: "anuj@example.com", PreferredUsername: "anuj", Name: "Anuj K Vadecha"}
 		user, err := provider.GetUserFromJSON(rctx, userInfoJSON(t, u), tokenUser, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "Anuj", user.FirstName)
@@ -223,30 +232,6 @@ func TestIsSameUser(t *testing.T) {
 	assert.True(t, provider.IsSameUser(rctx, dbUser, &model.User{AuthData: model.NewPointer("sub-1")}))
 	assert.False(t, provider.IsSameUser(rctx, dbUser, &model.User{AuthData: model.NewPointer("sub-2")}))
 	assert.False(t, provider.IsSameUser(rctx, dbUser, &model.User{}))
-}
-
-func TestGetEndSessionEndpoint(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{
-			"issuer":"https://kc.example",
-			"authorization_endpoint":"https://kc.example/auth",
-			"token_endpoint":"https://kc.example/token",
-			"userinfo_endpoint":"https://kc.example/userinfo",
-			"jwks_uri":"https://kc.example/jwks",
-			"end_session_endpoint":"https://kc.example/logout"
-		}`))
-	}))
-	defer server.Close()
-
-	provider := newOpenIDProvider(server.Client())
-	cfg := &model.Config{}
-	cfg.SetDefaults()
-	cfg.OpenIdSettings.Enable = model.NewPointer(true)
-	cfg.OpenIdSettings.DiscoveryEndpoint = model.NewPointer(server.URL)
-
-	endpoint, err := provider.GetEndSessionEndpoint(cfg, model.ServiceOpenid)
-	require.NoError(t, err)
-	assert.Equal(t, "https://kc.example/logout", endpoint)
 }
 
 func TestValidateIDToken(t *testing.T) {

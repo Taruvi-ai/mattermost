@@ -41,7 +41,6 @@ func (w *Web) InitOAuth() {
 	// API version independent OAuth as a client endpoints
 	w.MainRouter.Handle("/oauth/{service:[A-Za-z0-9]+}/complete", w.APIHandler(completeOAuth)).Methods(http.MethodGet)
 	w.MainRouter.Handle("/oauth/{service:[A-Za-z0-9]+}/login", w.APIHandler(loginWithOAuth)).Methods(http.MethodGet)
-	w.MainRouter.Handle("/oauth/openid/logout", w.APIHandler(logoutWithOpenID)).Methods(http.MethodGet)
 	w.MainRouter.Handle("/oauth/{service:[A-Za-z0-9]+}/mobile_login", w.APIHandler(mobileLoginWithOAuth)).Methods(http.MethodGet)
 	w.MainRouter.Handle("/oauth/{service:[A-Za-z0-9]+}/signup", w.APIHandler(signupWithOAuth)).Methods(http.MethodGet)
 
@@ -356,8 +355,6 @@ func completeOAuth(c *Context, w http.ResponseWriter, r *http.Request) {
 	renderError := func(err *model.AppError) {
 		if isMobile && hasRedirectURL {
 			utils.RenderMobileError(c.App.Config(), w, err, redirectURL)
-		} else if service == model.ServiceOpenid {
-			renderOpenIDLoginFailure(c, w, r, err)
 		} else {
 			utils.RenderWebAppError(c.App.Config(), w, r, err, c.App.AsymmetricSigningKey())
 		}
@@ -456,9 +453,6 @@ func completeOAuth(c *Context, w http.ResponseWriter, r *http.Request) {
 		}
 		// For web
 		c.App.AttachSessionCookies(c.AppContext, w, r)
-		if service == model.ServiceOpenid {
-			c.App.AttachOpenIDLogoutHint(w, r, body.IDToken)
-		}
 	}
 
 	auditRec.Success()
@@ -495,13 +489,7 @@ func loginWithOAuth(c *Context, w http.ResponseWriter, r *http.Request) {
 
 	authURL, err := c.App.GetOAuthLoginEndpoint(c.AppContext, w, r, c.Params.Service, model.OAuthActionLogin, redirectURL, loginHint, false, desktopToken, tokenID, inviteId)
 	if err != nil {
-		if c.Params.Service == model.ServiceOpenid {
-			err.Translate(c.AppContext.T)
-			c.LogErrorByCode(err)
-			renderOpenIDLoginFailure(c, w, r, err)
-		} else {
-			c.Err = err
-		}
+		c.Err = err
 		return
 	}
 
@@ -509,19 +497,6 @@ func loginWithOAuth(c *Context, w http.ResponseWriter, r *http.Request) {
 	c.LogAudit("success")
 
 	http.Redirect(w, r, authURL, http.StatusFound)
-}
-
-func renderOpenIDLoginFailure(c *Context, w http.ResponseWriter, r *http.Request, err *model.AppError) {
-	utils.RenderWebError(c.App.Config(), w, r, http.StatusSeeOther, url.Values{
-		"returnTo": {"/login?extra=login_error"},
-		"message":  {err.Message},
-	}, c.App.AsymmetricSigningKey())
-}
-
-func logoutWithOpenID(c *Context, w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, c.App.CompleteOpenIDLogout(w, r), http.StatusFound)
 }
 
 func mobileLoginWithOAuth(c *Context, w http.ResponseWriter, r *http.Request) {

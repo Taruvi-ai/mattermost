@@ -4787,6 +4787,10 @@
     "translation": "{{.Service}} SSO through OAuth 2.0 not available on this server."
   },
   {
+    "id": "api.user.login_by_oauth.openid_mismatch.app_error",
+    "translation": "Your username or email doesn't match. Contact your administrator."
+  },
+  {
     "id": "api.user.login_by_oauth.parse.app_error",
     "translation": "Could not parse auth data out of {{.Service}} user object."
   },

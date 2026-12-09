@@ -6,14 +6,12 @@ package app
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	b64 "encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,11 +32,7 @@ import (
 const (
 	OAuthCookieMaxAgeSeconds = 30 * 60 // 30 minutes
 	CookieOAuth              = "MMOAUTH"
-	CookieOAuthIdToken       = "MMOIDCIDTOKEN"
 	OpenIDScope              = "openid"
-	openIDLogoutIntentCookie = "MMOIDCLOGOUT"
-	openIDLogoutIntentType   = "openid-logout"
-	openIDLogoutIntentTTL    = time.Minute
 )
 
 const oauthTokenRedacted = "[REDACTED]"
@@ -816,6 +810,13 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 			return nil, appErr
 		}
 		if user == nil {
+			// CreateOAuthUser renames on a clash (neha -> neha0), which would fail the match on the next login.
+			if service == model.ServiceOpenid {
+				if taken, _ := a.GetUserByUsername(authUser.Username); taken != nil {
+					rctx.Logger().Warn("Refused OpenID login because the Keycloak username belongs to another account", mlog.String("user_id", taken.Id))
+					return nil, newOpenIDMismatchError("LoginByOAuth")
+				}
+			}
 			return a.CreateOAuthUser(rctx, service, bytes.NewReader(buf.Bytes()), inviteToken, inviteId, tokenUser)
 		}
 	} else {
@@ -825,14 +826,12 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 		if user.IsBot {
 			return nil, model.NewAppError("loginByOAuth", "api.user.login_by_oauth.bot_login_forbidden.app_error", nil, "", http.StatusForbidden)
 		}
-		if service == model.ServiceOpenid {
-			if appErr = checkUserNotDisabled(user); appErr != nil {
-				return nil, appErr
-			}
-		}
-
-		if appErr = a.UpdateOAuthUserAttrs(rctx, bytes.NewReader(buf.Bytes()), user, provider, service, tokenUser); appErr != nil {
+		if appErr = checkUserNotDisabled(user); appErr != nil {
 			return nil, appErr
+		}
+		if !openIDUserMatches(authUser, user) {
+			rctx.Logger().Warn("Refused OpenID login because the Keycloak username or email does not match the account", mlog.String("user_id", user.Id))
+			return nil, newOpenIDMismatchError("LoginByOAuth")
 		}
 	}
 
@@ -845,8 +844,7 @@ func (a *App) LoginByOAuth(rctx request.CTX, service string, userData io.Reader,
 }
 
 // linkOAuthUserByVerifiedEmail attaches an OpenID identity to an existing account that has no
-// SSO identity yet, matched by email. It only trusts emails the identity provider marks as
-// verified, so it is safe only while users cannot change their own email at the provider.
+// SSO identity yet. The verified email and the Keycloak username must both match that account.
 // It returns a nil user when no account can be linked.
 func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, authUser *model.User) (*model.User, *model.AppError) {
 	if service != model.ServiceOpenid || !authUser.EmailVerified || authUser.Email == "" {
@@ -869,6 +867,11 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, appErr
 	}
 
+	if !openIDUserMatches(authUser, user) {
+		rctx.Logger().Warn("Refused to link OpenID identity because the username does not match", mlog.String("user_id", user.Id))
+		return nil, newOpenIDMismatchError("linkOAuthUserByVerifiedEmail")
+	}
+
 	linkedUser, err := a.Srv().Store().User().LinkAuthDataByEmail(user.Id, authUser.Email, service, *authUser.AuthData)
 	if err != nil {
 		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
@@ -878,119 +881,21 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 	}
 
 	a.InvalidateCacheForUser(linkedUser.Id)
-	rctx.Logger().Info("Matched existing account to OpenID identity by verified email", mlog.String("user_id", linkedUser.Id))
+	rctx.Logger().Info("Matched existing account to OpenID identity by verified email and username", mlog.String("user_id", linkedUser.Id))
 
 	return linkedUser, nil
 }
 
-func (a *App) AttachOpenIDLogoutHint(w http.ResponseWriter, r *http.Request, idToken string) {
-	if idToken == "" {
-		return
-	}
-	a.setOpenIDLogoutHint(w, r, idToken, *a.Config().ServiceSettings.SessionLengthSSOInHours*60*60)
+// openIDUserMatches reports whether the Keycloak identity has the same username and email as the
+// Mattermost account. It is checked on every OpenID login, not only when an account is linked.
+// The provider has already cleaned the username and lowercased the email.
+func openIDUserMatches(authUser, user *model.User) bool {
+	return authUser.Username != "" && authUser.Username == user.Username &&
+		authUser.Email != "" && strings.EqualFold(authUser.Email, user.Email)
 }
 
-func (a *App) setOpenIDLogoutHint(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
-	subpath, _ := utils.GetSubpathFromConfig(a.Config())
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieOAuthIdToken,
-		Value:    value,
-		Path:     subpath,
-		Domain:   a.GetCookieDomain(),
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   GetProtocol(r) == "https",
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
-// SetOpenIDLogoutIntent is called by the authenticated logout POST. The browser
-// receives an opaque one-use cookie so the ID token stays out of the webapp.
-func (a *App) SetOpenIDLogoutIntent(w http.ResponseWriter, r *http.Request) error {
-	token := model.NewToken(openIDLogoutIntentType, openIDLogoutHintDigest(openIDLogoutHint(r)))
-	if err := a.Srv().Store().Token().Save(token); err != nil {
-		return err
-	}
-	a.setOpenIDLogoutIntentCookie(w, r, token.Token, int(openIDLogoutIntentTTL/time.Second))
-	return nil
-}
-
-func openIDLogoutHint(r *http.Request) string {
-	if cookie, err := r.Cookie(CookieOAuthIdToken); err == nil {
-		return cookie.Value
-	}
-	return ""
-}
-
-func openIDLogoutHintDigest(hint string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(hint)))
-}
-
-func (a *App) setOpenIDLogoutIntentCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
-	subpath, _ := utils.GetSubpathFromConfig(a.Config())
-	http.SetCookie(w, &http.Cookie{
-		Name:     openIDLogoutIntentCookie,
-		Value:    value,
-		Path:     path.Join(subpath, "oauth/openid/logout"),
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   GetProtocol(r) == "https",
-		SameSite: http.SameSiteStrictMode,
-	})
-}
-
-func (a *App) CompleteOpenIDLogout(w http.ResponseWriter, r *http.Request) string {
-	subpath, _ := utils.GetSubpathFromConfig(a.Config())
-	fallback := path.Join(subpath, "login") + "?extra=logged_out"
-
-	intent, err := r.Cookie(openIDLogoutIntentCookie)
-	if err != nil {
-		return fallback
-	}
-	token, appErr := a.ConsumeTokenOnce(openIDLogoutIntentType, intent.Value)
-	hint := openIDLogoutHint(r)
-	if appErr != nil || model.GetMillis()-token.CreateAt > openIDLogoutIntentTTL.Milliseconds() ||
-		token.Extra != openIDLogoutHintDigest(hint) {
-		return fallback
-	}
-
-	a.setOpenIDLogoutIntentCookie(w, r, "", -1)
-	a.setOpenIDLogoutHint(w, r, "", -1)
-
-	siteURL := a.GetSiteURL()
-	if siteURL == "" {
-		return fallback
-	}
-	provider, appErr := a.getSSOProvider(model.ServiceOpenid)
-	if appErr != nil {
-		return fallback
-	}
-	endSessionProvider, ok := provider.(interface {
-		GetEndSessionEndpoint(config *model.Config, service string) (string, error)
-	})
-	if !ok {
-		return fallback
-	}
-
-	endSessionURL, err := endSessionProvider.GetEndSessionEndpoint(a.Config(), model.ServiceOpenid)
-	if err != nil {
-		return fallback
-	}
-	endpoint, err := url.Parse(endSessionURL)
-	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") {
-		return fallback
-	}
-
-	q := endpoint.Query()
-	if clientID := model.SafeDereference(a.Config().OpenIdSettings.Id); clientID != "" {
-		q.Set("client_id", clientID)
-	}
-	q.Set("post_logout_redirect_uri", strings.TrimRight(siteURL, "/")+"/login?extra=logged_out")
-	if hint != "" {
-		q.Set("id_token_hint", hint)
-	}
-	endpoint.RawQuery = q.Encode()
-	return endpoint.String()
+func newOpenIDMismatchError(where string) *model.AppError {
+	return model.NewAppError(where, "api.user.login_by_oauth.openid_mismatch.app_error", nil, "", http.StatusConflict)
 }
 
 // LoginByIntune authenticates a user using a Microsoft Entra ID access_token from MSAL
@@ -1198,13 +1103,7 @@ func (a *App) GetAuthorizationCode(rctx request.CTX, w http.ResponseWriter, r *h
 	return authURL, nil
 }
 
-// OAuthUserInfo carries the provider response through account validation and session creation.
-type OAuthUserInfo struct {
-	io.ReadCloser
-	IDToken string
-}
-
-func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *http.Request, service, code, state, redirectURI string) (*OAuthUserInfo, map[string]string, *model.User, *model.AppError) {
+func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *http.Request, service, code, state, redirectURI string) (io.ReadCloser, map[string]string, *model.User, *model.AppError) {
 	provider, e := a.getSSOProvider(service)
 	if e != nil {
 		return nil, nil, nil, e
@@ -1349,7 +1248,7 @@ func (a *App) AuthorizeOAuthUser(rctx request.CTX, w http.ResponseWriter, r *htt
 	}
 
 	// Note that resp.Body is not closed here, so it must be closed by the caller
-	return &OAuthUserInfo{ReadCloser: resp.Body, IDToken: ar.IdToken}, stateProps, userFromToken, nil
+	return resp.Body, stateProps, userFromToken, nil
 }
 
 func (a *App) SwitchEmailToOAuth(rctx request.CTX, w http.ResponseWriter, r *http.Request, email, password, code, service string) (string, *model.AppError) {

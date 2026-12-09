@@ -24,7 +24,6 @@ import (
 	"github.com/mattermost/mattermost/server/v8/channels/app/email"
 	"github.com/mattermost/mattermost/server/v8/channels/store"
 	"github.com/mattermost/mattermost/server/v8/channels/utils"
-	"github.com/mattermost/mattermost/server/v8/channels/web"
 )
 
 func (api *API) InitUser() {
@@ -2401,23 +2400,10 @@ func Logout(c *Context, w http.ResponseWriter, r *http.Request) {
 	c.LogAudit("")
 
 	c.RemoveSessionCookie(w, r)
-	if session := c.AppContext.Session(); session.Id != "" {
-		if err := c.App.RevokeSessionById(c.AppContext, session.Id); err != nil {
+	if c.AppContext.Session().Id != "" {
+		if err := c.App.RevokeSessionById(c.AppContext, c.AppContext.Session().Id); err != nil {
 			c.Err = err
 			return
-		}
-
-		// Only a cookie-authenticated browser logout with the session's CSRF token can end SSO.
-		csrf := session.GetCSRF()
-		_, tokenLocation := app.ParseAuthTokenFromRequest(r)
-		if *c.App.Config().OpenIdSettings.Enable && tokenLocation == app.TokenLocationCookie &&
-			csrf != "" && r.Header.Get(model.HeaderCsrfToken) == csrf && web.GetOriginClient(r) == web.OriginClientWeb {
-			user, userErr := c.App.GetUser(session.UserId)
-			if userErr == nil && user.AuthService == model.ServiceOpenid {
-				if err := c.App.SetOpenIDLogoutIntent(w, r); err != nil {
-					c.Logger.Warn("Unable to prepare OpenID logout", mlog.Err(err))
-				}
-			}
 		}
 	}
 

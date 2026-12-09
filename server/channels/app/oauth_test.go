@@ -2343,6 +2343,64 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 		assert.NotZero(t, stored.DeleteAt)
 	})
 
+	t.Run("does not link when the username does not match", func(t *testing.T) {
+		existing := th.CreateUser(t)
+		authUser := &model.User{Username: "someoneelse", Email: existing.Email, EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
+
+		_, appErr := login(t, authUser, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		stored, appErr := th.App.GetUser(existing.Id)
+		require.Nil(t, appErr)
+		assert.Empty(t, stored.AuthService)
+		assert.Nil(t, stored.AuthData)
+	})
+
+	t.Run("checks the username and email on every login, not only the first", func(t *testing.T) {
+		existing := th.CreateUser(t)
+		sub := model.NewPointer(model.NewId())
+		_, appErr := login(t, &model.User{Username: existing.Username, Email: existing.Email, EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}, "")
+		require.Nil(t, appErr)
+
+		renamed := &model.User{Username: "renamed" + model.NewId()[:8], Email: existing.Email, EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		_, appErr = login(t, renamed, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		newEmail := &model.User{Username: existing.Username, Email: "changed-" + model.NewId() + "@example.com", EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		_, appErr = login(t, newEmail, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		// The refused logins must not have copied Keycloak's values into the account.
+		stored, appErr := th.App.GetUser(existing.Id)
+		require.Nil(t, appErr)
+		assert.Equal(t, existing.Username, stored.Username)
+		assert.Equal(t, existing.Email, stored.Email)
+
+		upperEmail := &model.User{Username: existing.Username, Email: strings.ToUpper(existing.Email), EmailVerified: true, AuthData: sub, AuthService: model.ServiceOpenid}
+		user, appErr := login(t, upperEmail, "")
+		require.Nil(t, appErr)
+		assert.Equal(t, existing.Id, user.Id)
+	})
+
+	t.Run("does not create a user whose Keycloak username belongs to another account", func(t *testing.T) {
+		th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.EnableUserCreation = true })
+		t.Cleanup(func() {
+			th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.EnableUserCreation = false })
+		})
+		other := th.CreateUser(t)
+		authUser := &model.User{Username: other.Username, Email: "new-" + model.NewId() + "@example.com", EmailVerified: true, AuthData: model.NewPointer(model.NewId()), AuthService: model.ServiceOpenid}
+
+		_, appErr := login(t, authUser, "")
+		require.NotNil(t, appErr)
+		assert.Equal(t, "api.user.login_by_oauth.openid_mismatch.app_error", appErr.Id)
+
+		_, appErr = th.App.GetUserByEmail(authUser.Email)
+		require.NotNil(t, appErr, "no account should be created under a renamed username")
+	})
+
 	t.Run("does not relink an account that already has an SSO identity", func(t *testing.T) {
 		existing := th.CreateUser(t)
 		_, err := th.App.Srv().Store().User().UpdateAuthData(existing.Id, model.ServiceGitlab, model.NewPointer("gitlab-1"), "", false)
@@ -2355,198 +2413,5 @@ func TestLoginByOAuthLinksVerifiedEmail(t *testing.T) {
 		stored, appErr := th.App.GetUser(existing.Id)
 		require.Nil(t, appErr)
 		assert.Equal(t, model.ServiceGitlab, stored.AuthService)
-	})
-}
-
-func TestAuthorizeOAuthUserReturnsIDTokenWithoutSettingLogoutCookie(t *testing.T) {
-	th := Setup(t)
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token":
-			require.NoError(t, json.NewEncoder(w).Encode(&model.AccessResponse{
-				AccessToken: model.NewId(),
-				TokenType:   model.AccessTokenType,
-				IdToken:     "id-tok-123",
-			}))
-		case "/user":
-			_, err := w.Write([]byte("{}"))
-			require.NoError(t, err)
-		}
-	}))
-	defer server.Close()
-
-	serverURL, err := url.Parse(server.URL)
-	require.NoError(t, err)
-
-	th.App.UpdateConfig(func(cfg *model.Config) {
-		*cfg.OpenIdSettings.Enable = true
-		*cfg.ServiceSettings.AllowedUntrustedInternalConnections = serverURL.Hostname()
-		*cfg.ServiceSettings.SessionLengthSSOInHours = 48
-	})
-
-	provider := &mocks.OAuthProvider{}
-	provider.On("GetSSOSettings", mock.Anything, mock.Anything, model.ServiceOpenid).Return(&model.SSOSettings{
-		Enable:          model.NewPointer(true),
-		Id:              model.NewPointer("test-client-id"),
-		Secret:          model.NewPointer("test-secret"),
-		TokenEndpoint:   model.NewPointer(server.URL + "/token"),
-		UserAPIEndpoint: model.NewPointer(server.URL + "/user"),
-	}, nil)
-	provider.On("GetUserFromIdToken", mock.Anything, "id-tok-123").Return(nil, nil)
-
-	prevProvider := einterfaces.GetOAuthProvider(model.ServiceOpenid)
-	einterfaces.RegisterOAuthProvider(model.ServiceOpenid, provider)
-	t.Cleanup(func() {
-		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, prevProvider)
-	})
-
-	idTokenForClient := func(t *testing.T, action string, extra map[string]string) string {
-		t.Helper()
-
-		oauthCookie := model.NewId()
-		token, appErr := th.App.CreateOAuthStateToken(generateOAuthStateTokenExtra("", action, oauthCookie))
-		require.Nil(t, appErr)
-
-		stateProps := map[string]string{"token": token.Token, "action": action}
-		for k, v := range extra {
-			stateProps[k] = v
-		}
-		state := base64.StdEncoding.EncodeToString([]byte(model.MapToJSON(stateProps)))
-
-		request := httptest.NewRequest(http.MethodGet, "https://chat.example.com", nil)
-		request.AddCookie(&http.Cookie{Name: CookieOAuth, Value: oauthCookie})
-		recorder := httptest.NewRecorder()
-
-		body, _, _, appErr := th.App.AuthorizeOAuthUser(th.Context, recorder, request, model.ServiceOpenid, "auth-code", state, "")
-		require.Nil(t, appErr)
-		require.NoError(t, body.Close())
-		for _, cookie := range recorder.Result().Cookies() {
-			assert.NotEqual(t, CookieOAuthIdToken, cookie.Name)
-		}
-		return body.IDToken
-	}
-
-	assert.Equal(t, "id-tok-123", idTokenForClient(t, model.OAuthActionLogin, nil))
-	assert.Equal(t, "id-tok-123", idTokenForClient(t, model.OAuthActionLogin, map[string]string{"desktop_token": model.NewId()}))
-	assert.Equal(t, "id-tok-123", idTokenForClient(t, model.OAuthActionMobile, nil))
-}
-
-func TestAttachOpenIDLogoutHint(t *testing.T) {
-	th := Setup(t)
-	th.App.UpdateConfig(func(cfg *model.Config) {
-		*cfg.ServiceSettings.SessionLengthSSOInHours = 48
-	})
-	recorder := httptest.NewRecorder()
-	th.App.AttachOpenIDLogoutHint(recorder, httptest.NewRequest(http.MethodGet, "https://chat.example.com", nil), "test-id-token")
-	cookies := recorder.Result().Cookies()
-	require.Len(t, cookies, 1)
-	assert.Equal(t, CookieOAuthIdToken, cookies[0].Name)
-	assert.Equal(t, 48*60*60, cookies[0].MaxAge)
-	assert.True(t, cookies[0].HttpOnly)
-	assert.True(t, cookies[0].Secure)
-}
-
-type fakeEndSessionProvider struct {
-	mocks.OAuthProvider
-	endpoint string
-}
-
-func (f *fakeEndSessionProvider) GetEndSessionEndpoint(_ *model.Config, _ string) (string, error) {
-	return f.endpoint, nil
-}
-
-func TestCompleteOpenIDLogout(t *testing.T) {
-	th := Setup(t).InitBasic(t)
-
-	th.App.UpdateConfig(func(cfg *model.Config) {
-		*cfg.ServiceSettings.SiteURL = "https://chat.example.com"
-		cfg.OpenIdSettings.Enable = model.NewPointer(true)
-		cfg.OpenIdSettings.Id = model.NewPointer("mattermost-stag")
-	})
-
-	prevProvider := einterfaces.GetOAuthProvider(model.ServiceOpenid)
-	t.Cleanup(func() {
-		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, prevProvider)
-	})
-
-	newRequest := func(t *testing.T, hint string) *http.Request {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "https://chat.example.com/oauth/openid/logout", nil)
-		if hint != "" {
-			req.AddCookie(&http.Cookie{Name: CookieOAuthIdToken, Value: hint})
-		}
-		rec := httptest.NewRecorder()
-		require.NoError(t, th.App.SetOpenIDLogoutIntent(rec, req))
-		cookies := rec.Result().Cookies()
-		require.Len(t, cookies, 1)
-		assert.Equal(t, http.SameSiteStrictMode, cookies[0].SameSite)
-		assert.True(t, cookies[0].HttpOnly)
-		assert.True(t, cookies[0].Secure)
-		req.AddCookie(cookies[0])
-		return req
-	}
-
-	t.Run("does not use or clear the hint without a logout intent", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "https://chat.example.com/oauth/openid/logout", nil)
-		req.AddCookie(&http.Cookie{Name: CookieOAuthIdToken, Value: "id-tok-123"})
-		rec := httptest.NewRecorder()
-		assert.Equal(t, "/login?extra=logged_out", th.App.CompleteOpenIDLogout(rec, req))
-		assert.Empty(t, rec.Result().Cookies())
-	})
-
-	t.Run("falls back to logged_out login URL when provider has no end_session_endpoint", func(t *testing.T) {
-		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, &mocks.OAuthProvider{})
-
-		req := newRequest(t, "id-tok-123")
-		rec := httptest.NewRecorder()
-
-		target := th.App.CompleteOpenIDLogout(rec, req)
-		assert.Equal(t, "/login?extra=logged_out", target)
-
-		cookies := rec.Result().Cookies()
-		require.Len(t, cookies, 2)
-		assert.Equal(t, CookieOAuthIdToken, cookies[1].Name)
-		assert.Equal(t, -1, cookies[1].MaxAge)
-	})
-
-	t.Run("builds OIDC end_session_endpoint redirect with client_id, post_logout_redirect_uri, and id_token_hint", func(t *testing.T) {
-		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, &fakeEndSessionProvider{
-			endpoint: "https://kc.example/realms/taruvi_new/protocol/openid-connect/logout",
-		})
-
-		req := newRequest(t, "id-tok-123")
-		rec := httptest.NewRecorder()
-
-		target := th.App.CompleteOpenIDLogout(rec, req)
-		parsed, err := url.Parse(target)
-		require.NoError(t, err)
-		assert.Equal(t, "https://kc.example/realms/taruvi_new/protocol/openid-connect/logout", parsed.Scheme+"://"+parsed.Host+parsed.Path)
-		assert.Equal(t, "mattermost-stag", parsed.Query().Get("client_id"))
-		assert.Equal(t, "https://chat.example.com/login?extra=logged_out", parsed.Query().Get("post_logout_redirect_uri"))
-		assert.Equal(t, "id-tok-123", parsed.Query().Get("id_token_hint"))
-
-		replay := httptest.NewRecorder()
-		assert.Equal(t, "/login?extra=logged_out", th.App.CompleteOpenIDLogout(replay, req))
-		assert.Empty(t, replay.Result().Cookies())
-	})
-
-	t.Run("an earlier browser session still gets a logout URL without a hint", func(t *testing.T) {
-		einterfaces.RegisterOAuthProvider(model.ServiceOpenid, &fakeEndSessionProvider{
-			endpoint: "https://kc.example/realms/test/protocol/openid-connect/logout",
-		})
-		req := newRequest(t, "")
-		parsed, err := url.Parse(th.App.CompleteOpenIDLogout(httptest.NewRecorder(), req))
-		require.NoError(t, err)
-		assert.Equal(t, "mattermost-stag", parsed.Query().Get("client_id"))
-		assert.Empty(t, parsed.Query().Get("id_token_hint"))
-	})
-
-	t.Run("an earlier logout intent does not clear a new login hint", func(t *testing.T) {
-		req := newRequest(t, "")
-		req.AddCookie(&http.Cookie{Name: CookieOAuthIdToken, Value: "new-login"})
-		rec := httptest.NewRecorder()
-		assert.Equal(t, "/login?extra=logged_out", th.App.CompleteOpenIDLogout(rec, req))
-		assert.Empty(t, rec.Result().Cookies())
 	})
 }
