@@ -12,7 +12,6 @@ This repository is a modified version of [Mattermost](https://github.com/matterm
 | `server/cmd/mattermost/main.go` | Registers the OpenID Connect provider | 2026-10-29 |
 | `server/config/client.go` | OpenID Connect login settings sent to clients without a license | 2026-11-12 |
 | `server/config/client_test.go` | Test for OpenID Connect settings without a license | 2026-11-12 |
-| `server/channels/store/` (`store.go`, `sqlstore/user_store.go`, `retrylayer/`, `timerlayer/`, `storetest/`) | `UserStore.LinkAuthDataByEmail`: links an account to its OpenID identity in one conditional update | 2026-12-09 |
 | `server/go.mod`, `server/go.sum` | Adds `github.com/coreos/go-oidc/v3` for ID-token verification | 2026-12-09 |
 | `webapp/channels/src/components/about_build_modal/about_build_modal.tsx` | Link to this repository's source for the running build | 2026-11-12 |
 | `webapp/channels/src/components/global_header/left_controls/product_menu/` | Edition badge and edition menu item removed from the product menu | 2026-11-12 |

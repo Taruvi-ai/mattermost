@@ -859,6 +859,10 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, appErr
 	}
 
+	if user.AuthService != "" {
+		return nil, nil
+	}
+
 	if appErr := checkUserNotBot(user); appErr != nil {
 		return nil, appErr
 	}
@@ -872,18 +876,19 @@ func (a *App) linkOAuthUserByVerifiedEmail(rctx request.CTX, service string, aut
 		return nil, newOpenIDMismatchError("linkOAuthUserByVerifiedEmail")
 	}
 
-	linkedUser, err := a.Srv().Store().User().LinkAuthDataByEmail(user.Id, authUser.Email, service, *authUser.AuthData)
-	if err != nil {
+	if _, err := a.Srv().Store().User().UpdateAuthData(user.Id, service, authUser.AuthData, "", false); err != nil {
 		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
-	if linkedUser == nil {
-		return nil, model.NewAppError("linkOAuthUserByVerifiedEmail", "app.user.update_auth_data.app_error", nil, "", http.StatusConflict)
-	}
 
-	a.InvalidateCacheForUser(linkedUser.Id)
-	rctx.Logger().Info("Matched existing account to OpenID identity by verified email and username", mlog.String("user_id", linkedUser.Id))
+	a.InvalidateCacheForUser(user.Id)
 
-	return linkedUser, nil
+	user.AuthService = service
+	user.AuthData = authUser.AuthData
+	user.Password = ""
+
+	rctx.Logger().Info("Matched existing account to OpenID identity by verified email and username", mlog.String("user_id", user.Id))
+
+	return user, nil
 }
 
 // openIDUserMatches reports whether the Keycloak identity has the same username and email as the
