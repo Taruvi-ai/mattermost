@@ -12,10 +12,17 @@
   },
   "TeamSettings": {
     "SiteName": "Taruvi",
+    "EnableCustomBrand": true,
+    "CustomBrandText": "### Welcome to Taruvi Chat\nSign in with your Taruvi account to access team channels and direct messages.",
+    "CustomDescriptionText": "Sign in to Taruvi Chat",
     "TeammateNameDisplay": "full_name",
     "MaxUsersPerTeam": 5000,
     "MaxChannelsPerTeam": 20000,
     "MaxNotificationsPerChannel": 1000000
+  },
+  "OpenIdSettings": {
+    "ButtonText": "Continue with Taruvi",
+    "ButtonColor": "#145DBF"
   },
   "AnnouncementSettings": {
     "UserNoticesEnabled": false

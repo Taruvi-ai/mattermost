@@ -132,6 +132,7 @@ Plugin on/off state and settings are server config, so they don't come with a da
    - Raise the ingress body size to `200m`.
    - Set the push server once mobile is decided.
    - Run `deploy/eox-parity/apply.sh mattermost-production`. Local mode is already on there.
+   - **One-time profile picture sync (right after the DB switch, before opening prod to users):** run `deploy/eox-parity/sync-profile-pictures.sh mattermost-production --context eos-eks-prod` (add `--dry-run` first to preview). Old EOX chat served avatars from EOS 3.x (`eosapi.eoxvantage.com`), whereas Taruvi chat manages avatars inside Mattermost S3 — so this copies current EOS photos into Mattermost and clears older Mattermost photos for users who removed them in EOS. **Do not re-run after go-live**, or it will overwrite new photos uploaded directly in Taruvi chat.
 
 `apply.sh` gives the same result whether it runs on the current Taruvi roles or on a copied EOX database. It ends by printing the roles so you can check them.
 
@@ -143,3 +144,4 @@ Plugin on/off state and settings are server config, so they don't come with a da
 | --- | --- |
 | `config-patch.json` | Settings merged into the stored config with `mmctl config patch`. Only listed keys change |
 | `apply.sh <installation>` | Applies the patch and the permission rules inside the pod, then prints the roles |
+| `sync-profile-pictures.sh <installation>` | One-time cutover step: syncs current EOS 3.x profile pictures into Mattermost S3 via the local API (`--dry-run` supported) |
