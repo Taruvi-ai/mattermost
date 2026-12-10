@@ -55,8 +55,6 @@ spec:
     value: 'false'
   - name: MM_EMAILSETTINGS_ENABLESIGNUPWITHEMAIL
     value: 'false'
-  - name: MM_FILESETTINGS_AMAZONS3BUCKET
-    value: eoschat
   - name: MM_FILESETTINGS_AMAZONS3PATHPREFIX
     value: taruvi-stag/prod
   - name: MM_FILESETTINGS_AMAZONS3ACCESSKEYID
